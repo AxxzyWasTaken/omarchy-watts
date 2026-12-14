@@ -2,6 +2,8 @@ import QtQuick
 import QtQml
 import Quickshell
 import Quickshell.Io
+import Quickshell.Services.UPower
+import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -23,6 +25,15 @@ BarWidget {
     property real watts: -1
     property string powerState: ""
     property double lastGraphSample: 0
+
+    // Live but cheap: the SMC refreshes power_now about once a second, and one
+    // power_now read is ~0.4 ms versus ~5 ms for the whole uevent (every property
+    // is a separate SMC call). So read only power_now, once a second, on battery.
+    // On AC nothing is polled (UPower tells us when the plug changes), and after
+    // a minute without input the bar drops to one read every 10 s.
+    readonly property bool onBattery: !!UPower.onBattery
+    readonly property int liveInterval: 1000
+    readonly property int idleInterval: 10000
 
     function close() {
         popupOpen = false
@@ -138,7 +149,8 @@ BarWidget {
             "[ -f \"$d/type\" ] || continue; " +
             "[ \"$(cat \"$d/type\" 2>/dev/null)\" = \"Battery\" ] || continue; " +
             "if [ -f \"$d/scope\" ] && [ \"$(cat \"$d/scope\" 2>/dev/null)\" = \"Device\" ]; then continue; fi; " +
-            "[ -f \"$d/uevent\" ] && printf '%s\\n' \"$d/uevent\"; " +
+            "if [ -f \"$d/power_now\" ]; then printf 'P %s\\n' \"$d/power_now\"; " +
+            "elif [ -f \"$d/current_now\" ] && [ -f \"$d/voltage_now\" ]; then printf 'C %s %s\\n' \"$d/current_now\" \"$d/voltage_now\"; fi; " +
             "done"
         ]
         stdout: StdioCollector {
@@ -157,85 +169,92 @@ BarWidget {
     Instantiator {
         id: batteryViews
         model: root.batteryPaths
-        delegate: FileView {
+        delegate: QtObject {
             required property string modelData
-            path: modelData
-            blockAllReads: true
-            printErrors: false
+            readonly property var parts: modelData.split(" ")
+            readonly property bool direct: parts[0] === "P"
+            property FileView first: FileView {
+                path: parts[1] || ""
+                blockAllReads: true
+                printErrors: false
+            }
+            property FileView second: FileView {
+                path: parts[2] || ""
+                blockAllReads: true
+                printErrors: false
+            }
         }
         onObjectAdded: Qt.callLater(root.sample)
     }
 
-    function parseUevent(raw) {
-        const fields = {}
-        for (const line of raw.split("\n")) {
-            const at = line.indexOf("=")
-            if (at > 0) fields[line.slice(0, at)] = line.slice(at + 1)
-        }
-        return fields
+    function readNumber(view) {
+        if (!view || view.path === "") return NaN
+        view.reload()
+        const raw = String(view.text() || "").trim()
+        return raw === "" ? NaN : Number(raw)
     }
 
     function sample() {
-        const previousWatts = watts
-        const previousState = powerState
-
-        let dischargingWatts = 0
-        let anyDischarging = false
-        let anyValidWatts = false
-        let fallbackState = ""
-
-        for (let i = 0; i < batteryViews.count; i++) {
-            const view = batteryViews.objectAt(i)
-            if (!view) continue
-            view.reload()
-            const raw = view.text()
-            if (!raw) continue
-
-            const fields = parseUevent(raw)
-            if (fields.POWER_SUPPLY_PRESENT === "0") continue
-
-            const status = fields.POWER_SUPPLY_STATUS || ""
-            if (!fallbackState && status) fallbackState = status
-
-            if (status === "Discharging") {
-                anyDischarging = true
-                let w = NaN
-                if (fields.POWER_SUPPLY_POWER_NOW !== undefined) {
-                    w = Math.abs(Number(fields.POWER_SUPPLY_POWER_NOW)) / 1000000
-                } else if (fields.POWER_SUPPLY_CURRENT_NOW !== undefined && fields.POWER_SUPPLY_VOLTAGE_NOW !== undefined) {
-                    w = Math.abs(Number(fields.POWER_SUPPLY_CURRENT_NOW)) * Math.abs(Number(fields.POWER_SUPPLY_VOLTAGE_NOW)) / 1e12
-                }
+        let total = 0
+        let anyValid = false
+        if (onBattery) {
+            for (let i = 0; i < batteryViews.count; i++) {
+                const b = batteryViews.objectAt(i)
+                if (!b) continue
+                const w = b.direct
+                    ? Math.abs(readNumber(b.first)) / 1000000
+                    : Math.abs(readNumber(b.first)) * Math.abs(readNumber(b.second)) / 1e12
                 if (isFinite(w) && w >= 0) {
-                    dischargingWatts += w
-                    anyValidWatts = true
+                    total += w
+                    anyValid = true
                 }
             }
         }
 
-        powerState = anyDischarging ? "Discharging" : fallbackState
-        watts = anyDischarging && anyValidWatts ? dischargingWatts : -1
+        powerState = batteryPaths.length === 0 ? "" : (onBattery ? "Discharging" : "AC")
+        watts = onBattery && anyValid ? total : -1
 
         const now = Date.now()
-        // Read four times a second, but only redraw immediately for a new
-        // measurement; otherwise advance the history once per second.
-        if (now - lastGraphSample < 1000 && watts === previousWatts && powerState === previousState)
-            return
         lastGraphSample = now
+        if (!onBattery) {
+            // Nothing is sampled on AC, so drop the discharge history now
+            // instead of leaving stale 2-minute stats in the popup.
+            if (history.samples.length) {
+                history.samples = []
+                chart.requestPaint()
+            }
+            return
+        }
 
         const points = history.samples.filter(p => p.t > now - 120000 && p.t <= now)
         // Preserve a visible gap across suspend and missing readings.
-        if (points.length && now - points[points.length - 1].t > 3000)
+        if (points.length && now - points[points.length - 1].t > idleInterval + 5000)
             points.push({t: now - 1, w: null})
         points.push({t: now, w: watts >= 0 ? watts : null})
-        history.samples = points.slice(-482)
+        history.samples = points.slice(-130)
         chart.requestPaint()
     }
 
+    // No input for a minute: nobody is watching the bar, so sample slowly.
+    // Video and other idle inhibitors keep it live.
+    IdleMonitor {
+        id: idle
+        enabled: root.onBattery
+        timeout: 60
+        respectInhibitors: true
+    }
+
     Timer {
-        interval: 250
-        running: true
+        interval: idle.isIdle ? root.idleInterval : root.liveInterval
+        running: root.onBattery && root.batteryPaths.length > 0
         repeat: true
         onTriggered: root.sample()
+    }
+
+    onOnBatteryChanged: Qt.callLater(root.sample)
+    Connections {
+        target: idle
+        function onIsIdleChanged() { if (!idle.isIdle) Qt.callLater(root.sample) }
     }
 
     Component.onCompleted: batteryDiscovery.running = true
